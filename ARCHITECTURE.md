@@ -18,7 +18,7 @@
 | 界面 | `eframe` / `egui` | 原生窗口 + 立即模式 UI（不是网页，也不用装运行时） |
 | 托盘图标 | `tray-icon` | 任务栏右下角图标与右键菜单 |
 | 网络请求 | `reqwest`（阻塞模式） | 调用雷神的 HTTP 接口 |
-| 进程扫描 | `sysinfo` | 每秒看一遍系统里跑着什么程序 |
+| 进程扫描 | `windows`（Toolhelp 快照） | 轻量拿进程名；需要路径时按 PID 查询并缓存 |
 | Windows 系统功能 | `windows` | 关机消息、剪贴板、注册表、托盘窗口、通知身份等 |
 
 **它不做什么**：不注入游戏、不修改雷神客户端、不模拟点击，只调用官方网页版自己用的那几个 HTTP 接口。
@@ -120,8 +120,8 @@ leigod-pause/
 
 | 线程名 | 位置 | 干什么 | 什么时候结束 |
 |---|---|---|---|
-| 主线程 | `main.rs` / `gui.rs` | 跑 egui 界面循环（**窗口隐藏时这个循环会停摆**，见 6.1） | 程序退出 |
-| `monitor` | `monitor.rs` | 每秒扫描进程、跑状态机、到点调暂停接口 | 永不 |
+| 主线程 | `main.rs` / `gui.rs` | 跑 egui 界面循环（隐藏时窗口留在屏幕外，见 6.1） | 程序退出 |
+| `monitor` | `monitor.rs` | 按分档节奏扫描进程、跑状态机、到点调暂停接口 | 永不 |
 | `tray-menu` | `events.rs` | 阻塞等待托盘右键菜单点击 | 永不 |
 | `tray-click` | `events.rs` | 阻塞等待托盘图标左键点击 → 显示主窗口 | 永不 |
 | `notify` | `events.rs` | 收通知队列 → 弹 Windows 通知 | 永不 |
@@ -171,7 +171,7 @@ leigod-pause/
 以"游戏退出 → 自动暂停"为例，标出每一步落在哪个文件：
 
 ```
-monitor.rs: loop (每 update 秒一轮)
+monitor.rs: loop (每 update 秒一轮状态节拍；进程扫描按 空闲 3s / 游戏 2s / 宽限 1s 分档)
    │
    ├─ ① 配置文件热加载：比对 config.ini 的修改时间，变了就重新读（含 token）
    │
@@ -181,7 +181,8 @@ monitor.rs: loop (每 update 秒一轮)
    │
    ├─ ④ 有欠着的暂停 → 每 15 秒重试一次（网络抖动、token 失效期间）
    │
-   ├─ ⑤ sysinfo 扫描进程 → find_game() 匹配（顺序：进程名规则 → 目录规则 → Steam 库）
+   ├─ ⑤ Toolhelp 快照拿进程名 → find_game() 匹配（顺序：黑名单 → 进程名规则 → 目录规则 → Steam 库）
+   │       路径按需查询并按 PID 缓存，进程没变就不会重复 OpenProcess
    │       │
    │       ├─ 匹配到 → mode = InGame，必要时 actions::do_recover() 自动恢复加速
    │       │
@@ -202,15 +203,17 @@ monitor.rs: loop (每 update 秒一轮)
 
 ## 6. 界面与托盘的三个坑（绕开它们的设计）
 
-### 6.1 窗口隐藏时，egui 循环会"停摆"
+### 6.1 窗口不能真隐藏：eframe 会在 Poll 上空转
 
-Windows 下窗口被隐藏后，winit（egui 的窗口后端）的 `request_redraw` **不会**唤醒事件循环，`App::update()` 就再也不会被调用。后果：如果托盘菜单事件放在界面循环里处理，**隐藏状态下点托盘毫无反应**（早期版本踩过这个坑）。
+Windows 下窗口被真正隐藏（`ShowWindow(SW_HIDE)` / `ViewportCommand::Visible(false)`）后，winit 的 `request_redraw` 收不到 `RedrawRequested`；eframe 0.32 在 `check_redraw_requests` 里已经把控制流设成 `Poll`，没有后续重绘事件就再也不会回到 `Wait`——主线程空转。实测点 X 隐藏到托盘后**单核约 95%**（12 线程机器任务管理器约 7~8%，就是用户看到的 7%）。
 
-**所以**：托盘菜单、托盘点击、系统通知、窗口显示全部放在**独立线程**（`events.rs`），只用原生的 `ShowWindow` + egui 的 `ViewportCommand` 来显示窗口，绝不依赖界面循环还活着。
+**所以**：隐藏 = 窗口保持 winit 侧「可见」，移到屏幕外 `(-32000,-32000)`，并加 `WS_EX_TOOLWINDOW` 从任务栏/Alt-Tab 摘掉；`gui.rs` 用 `gui_visible` 闸门在隐藏时跳过整帧布局/绘制。显示时移回屏幕、去掉 `WS_EX_TOOLWINDOW`。
+
+托盘菜单、托盘点击、系统通知、窗口显示仍然放在**独立线程**（`events.rs`），不依赖界面循环。
 
 ### 6.2 点 X 是"隐藏到托盘"，不是退出
 
-在 `gui.rs` 的 `update()` 里监听 `close_requested()`，拦截关闭并回一条 `CancelClose` + `Visible(false)`。真正退出走托盘菜单的「退出 / 退出并暂停时长」。
+在 `gui.rs` 的 `update()` 里监听 `close_requested()`，拦截关闭并回一条 `CancelClose`，然后走 `AppState::native_hide_window()`（屏幕外 + 工具窗口）。真正退出走托盘菜单的「退出 / 退出并暂停时长」。
 
 ### 6.3 通知必须挂在"应用身份"（AUMID）上
 
@@ -270,7 +273,7 @@ Windows 的 toast 通知要求发送方有一个已注册的 AppUserModelID，�
 | `uname` | 空 | 手机号（短信登录用） |
 | `password` / `md5` | 空 / `0` | 旧版密码字段，**当前登录链路不使用**，仅为兼容保留 |
 | `games` | `notepad` | 游戏规则：进程名（如 `GTA5`）或目录（如 `D:\Games\...\WARDOGS`），逗号分隔 |
-| `update` | 1 | 进程扫描间隔（秒） |
+| `update` | 1 | 状态机节拍（秒）；进程扫描在此基础上分档（空闲 3s / 游戏 2s / 宽限 1s） |
 | `looptime` | 30 | 旧版字段，已被 `grace` 取代 |
 | `grace` | 180 | 游戏全部退出后等待多久再暂停（10~600 秒） |
 | `http_port` | 18100 | 本地验证码接口端口 |

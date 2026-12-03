@@ -1,8 +1,8 @@
 //! 共享状态与轻量日志（文件 + 内存环形缓冲供 GUI 读取）
 //!
-//! 注意：窗口隐藏时 egui 的 update 循环会停摆（Windows 下隐藏窗口的
-//! request_redraw 不会唤醒事件循环），因此托盘菜单、显示窗口、系统通知
-//! 全部走独立线程，绝不依赖 GUI 循环。GUI 循环只在窗口可见时负责绘制。
+//! 注意：窗口「隐藏」采用屏幕外 + WS_EX_TOOLWINDOW，而不是真正 SW_HIDE：
+//! eframe 0.32 对隐藏窗口请求重绘会卡在 ControlFlow::Poll 上空转（单核 100%）。
+//! 托盘菜单、显示窗口、系统通知仍全部走独立线程，不依赖 GUI 循环。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -99,6 +99,8 @@ pub struct AppState {
     pub gui_ctx: Mutex<Option<egui::Context>>,
     /// 原生窗口句柄（ShowWindow 兜底用）
     pub native_hwnd: Mutex<Option<isize>>,
+    /// 主窗口当前是否可见（隐藏时不跑界面布局/绘制，规避 winit 对隐藏窗口的持续重绘）
+    pub gui_visible: AtomicBool,
 }
 
 impl AppState {
@@ -124,6 +126,7 @@ impl AppState {
             log_buf: Mutex::new(VecDeque::with_capacity(600)),
             gui_ctx: Mutex::new(None),
             native_hwnd: Mutex::new(None),
+            gui_visible: AtomicBool::new(false),
         }
     }
 
@@ -150,6 +153,7 @@ impl AppState {
 
     /// 显示主窗口：原生 ShowWindow（唤醒 egui 循环）+ egui Focus 命令
     pub fn native_show_window(&self) {
+        self.gui_visible.store(true, Ordering::SeqCst);
         if let Some(ctx) = self.gui_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -162,6 +166,8 @@ impl AppState {
             };
             let hwnd = HWND(h as *mut std::ffi::c_void);
             unsafe {
+                // 恢复任务栏/Alt-Tab 入口
+                set_tool_window(hwnd, false);
                 // 隐藏启动的窗口停在屏幕外（规避 eframe 首帧闪现），显示前移回上次位置
                 let saved = *self.window_pos.lock().unwrap_or_else(|e| e.into_inner());
                 match saved.filter(|p| pos_on_screen(*p)) {
@@ -173,6 +179,33 @@ impl AppState {
             }
         }
         log(self, "显示主窗口");
+    }
+
+    /// 隐藏主窗口：移到屏幕外但保持「可见」。
+    /// 真正 ShowWindow(SW_HIDE) 后，winit 的 request_redraw 收不到 RedrawRequested，
+    /// eframe 的控制流会卡在 Poll 上空转（实测点 X 隐藏后单核 ~95%）；
+    /// 窗口留在屏幕外则重绘照常投递，1 秒一次的空帧开销可以忽略。
+    pub fn native_hide_window(&self) {
+        self.gui_visible.store(false, Ordering::SeqCst);
+        if let Some(h) = *self.native_hwnd.lock().unwrap_or_else(|e| e.into_inner()) {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            };
+            unsafe {
+                // 移出任务栏与 Alt-Tab，避免屏幕外的「可见」窗口留下入口
+                set_tool_window(HWND(h as *mut std::ffi::c_void), true);
+                let _ = SetWindowPos(
+                    HWND(h as *mut std::ffi::c_void),
+                    None,
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     /// 弹出系统通知（由 notify 线程实际执行，任何线程可调用）
@@ -252,6 +285,31 @@ pub fn move_window_to(hwnd_isize: isize, pos: (i32, i32)) {
             0,
             SWP_NOSIZE | SWP_NOZORDER,
         );
+    }
+}
+
+/// 切换 WS_EX_TOOLWINDOW：隐藏时把窗口从任务栏/Alt-Tab 摘掉，显示时恢复
+fn set_tool_window(hwnd: windows::Win32::Foundation::HWND, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_TOOLWINDOW.0 as isize;
+        let next = if on { ex | bit } else { ex & !bit };
+        if next != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 }
 

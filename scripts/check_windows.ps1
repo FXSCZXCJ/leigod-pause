@@ -1,4 +1,6 @@
-# 列出指定进程的所有顶层窗口及可见性（验证「静默进托盘」是否真的没有可见窗口）
+# 列出指定进程的所有顶层窗口、可见性与位置。
+# 注意：本程序的「隐藏」是屏幕外 + WS_EX_TOOLWINDOW，IsWindowVisible 会是 True，
+# 需要用 rect 判断是否在屏幕外（-32000,-32000）。
 # 用法: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check_windows.ps1 -TargetPid 1234
 param([Parameter(Mandatory = $true)][int]$TargetPid)
 
@@ -14,6 +16,8 @@ public class WinEnum {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 
   public static List<string> Describe(uint targetPid) {
     var rows = new List<string>();
@@ -25,7 +29,11 @@ public class WinEnum {
         GetClassName(hWnd, cls, 256);
         var txt = new StringBuilder(256);
         GetWindowText(hWnd, txt, 256);
-        rows.Add(String.Format("pid={0} visible={1} class={2} title={3}", owner, IsWindowVisible(hWnd), cls, txt));
+        RECT r;
+        GetWindowRect(hWnd, out r);
+        var offscreen = r.Right <= 0 || r.Bottom <= 0 || r.Left <= -10000 || r.Top <= -10000;
+        rows.Add(String.Format("pid={0} visible={1} offscreen={2} rect=({3},{4})-({5},{6}) class={7} title={8}",
+          owner, IsWindowVisible(hWnd), offscreen, r.Left, r.Top, r.Right, r.Bottom, cls, txt));
       }
       return true;
     }, IntPtr.Zero);

@@ -465,7 +465,8 @@ fn run_gui(
             // 创建时就定好可见性。注意 eframe 在首帧渲染后会无条件 set_visible(true)
             // （egui #2279 防白闪），隐藏启动仍会闪现约一帧——因此配合 window_builder
             // 钩子把隐藏启动的窗口放到屏幕外，让那次闪现不可见；显示时由
-            // native_show_window 把窗口移回屏幕中央。
+            // native_show_window 把窗口移回屏幕中央。隐藏后也保持 winit「可见」
+            // （屏幕外 + WS_EX_TOOLWINDOW），避免 eframe 在隐藏窗口上 Poll 空转。
             .with_visible(start_visible),
         centered: start_visible,
         window_builder: Some(Box::new(move |vb| {

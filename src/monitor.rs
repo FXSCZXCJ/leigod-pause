@@ -38,6 +38,11 @@ pub fn run(state: Arc<AppState>, cfg: Arc<SharedConfig>, rx: Receiver<MonCmd>) {
     // 假暂停巡检：采样剩余时长，对比检测「标记暂停但时长在扣」
     let mut last_exp_sample: Option<(Instant, i64)> = None;
     let mut fake_strikes: u32 = 0;
+    // 进程扫描：路径查询结果按 PID 缓存，只有新进程才开销一次 OpenProcess
+    let mut path_cache = PathCache::default();
+    let mut last_game: Option<String> = None;
+    // 扫描节奏与 1 秒状态节拍解耦（宽限期倒计时仍按秒刷新）
+    let mut next_scan = Instant::now();
     let mut next_fake_check = Instant::now();
     // 启动验证窗口：前 5 分钟加密巡检剩余时长，兜住「未暂停 / 假暂停」的漏网场景
     let startup_verify_until = Instant::now() + Duration::from_secs(300);
@@ -144,9 +149,31 @@ pub fn run(state: Arc<AppState>, cfg: Arc<SharedConfig>, rx: Receiver<MonCmd>) {
             }
         }
 
-        // 5) 进程扫描与状态机（Toolhelp 轻量扫描，比 sysinfo 全量刷新便宜一个数量级）
-        let procs = scan_processes(&state);
-        let game = find_game(&procs, &conf.games, &conf.blacklist, &steam_roots, conf.auto_steam);
+        // 5) 进程扫描与状态机。扫描按固定节奏执行，不随 1 秒状态节拍全量重扫；
+        //    两次扫描之间沿用上次结果，宽限期倒计时/状态条仍每秒刷新。
+        let game = if Instant::now() >= next_scan {
+            let procs = scan_processes(&state);
+            path_cache.retain_live(&procs);
+            let rules = GameRules::new(
+                &conf.games,
+                &conf.blacklist,
+                &steam_roots,
+                conf.auto_steam,
+            );
+            let found = find_game(&procs, &rules, &mut path_cache);
+            let interval = match mode {
+                // 宽限期要显示秒数，保持 1 秒扫一次；有游戏时退出检测也快一些
+                Mode::Grace { .. } => 1,
+                Mode::InGame(_) => 2,
+                // 空闲/已暂停：3 秒足够，游戏启动后最多 3 秒被发现
+                Mode::Idle => 3,
+            };
+            next_scan = Instant::now() + Duration::from_secs(interval);
+            found
+        } else {
+            last_game.clone()
+        };
+        last_game = game.clone();
         let game_running = game.is_some();
 
         let prev = mode_label(&mode);
@@ -256,12 +283,14 @@ pub fn run(state: Arc<AppState>, cfg: Arc<SharedConfig>, rx: Receiver<MonCmd>) {
             && !state.pending_pause.load(Ordering::SeqCst)
             && Instant::now() >= next_fake_check
         {
-            next_fake_check = Instant::now() + Duration::from_secs(60);
             let min_gap = if in_startup_window {
                 60
             } else {
                 FAKE_CHECK_MIN_GAP_SECS
             };
+            // 采样间隔必须 >= min_gap：否则每次巡检都会覆盖上一次采样，
+            // 两次采样永远凑不够间隔，假暂停检测在启动窗口之后就失效了
+            next_fake_check = Instant::now() + Duration::from_secs(min_gap);
             if let Ok(info) = actions::query_info(&state) {
                 if let Some(exp) = info.expiry_time_samp {
                     let now = Instant::now();
@@ -350,8 +379,10 @@ pub fn run(state: Arc<AppState>, cfg: Arc<SharedConfig>, rx: Receiver<MonCmd>) {
 /// 轻量进程扫描：Toolhelp 快照拿 PID 与进程名，再逐个开进程只查一项完整路径。
 /// 之前用 sysinfo 每秒全量刷新（每进程查询名称/路径/命令行/内存/CPU 等十几项），
 /// 在几百个进程的机器上每秒开销几十毫秒；这里只查需要的一项，开销低一个数量级。
-/// 返回 (进程名含 .exe，exe 完整路径——系统进程打不开时为空串)。
-fn scan_processes(state: &AppState) -> Vec<(String, String)> {
+/// 返回 (PID，进程名含 .exe)。
+/// 完整路径改为匹配时按需查询并缓存（见 PathCache）：绝大多数进程永远不需要路径，
+/// 系统进程打不开也不会每秒重复调用一次 OpenProcess（安全软件会拖慢这一步）。
+fn scan_processes(state: &AppState) -> Vec<(u32, String)> {
     let out = scan_processes_inner();
     if out.is_empty() {
         // 空结果基本只在快照失败时出现，按分钟级限流记录
@@ -360,14 +391,14 @@ fn scan_processes(state: &AppState) -> Vec<(String, String)> {
     out
 }
 
-fn scan_processes_inner() -> Vec<(String, String)> {
+fn scan_processes_inner() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(u32, String)> = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return out;
@@ -386,8 +417,7 @@ fn scan_processes_inner() -> Vec<(String, String)> {
                         .unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
                     if !name.is_empty() {
-                        let exe = process_image_path(entry.th32ProcessID);
-                        out.push((name, exe));
+                        out.push((entry.th32ProcessID, name));
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -398,6 +428,37 @@ fn scan_processes_inner() -> Vec<(String, String)> {
         let _ = CloseHandle(snap);
     }
     out
+}
+
+/// PID → (进程名, exe 完整路径) 缓存。
+/// 进程路径在生命周期内不变，同一个 PID 反复扫描只需查一次；查询失败的进程
+/// 也缓存空串，避免每秒对受保护的系统进程重复 OpenProcess。
+#[derive(Default)]
+struct PathCache {
+    map: std::collections::HashMap<u32, (String, String)>,
+}
+
+impl PathCache {
+    /// 取进程路径；同名 PID 直接复用缓存，未命中才真正查询
+    fn path_of(&mut self, pid: u32, name: &str) -> String {
+        if let Some((cached_name, path)) = self.map.get(&pid) {
+            if cached_name == name {
+                return path.clone();
+            }
+        }
+        let path = process_image_path(pid);
+        self.map.insert(pid, (name.to_string(), path.clone()));
+        path
+    }
+
+    /// 丢掉已退出进程的缓存（PID 可能被复用，保留旧路径会误判）
+    fn retain_live(&mut self, procs: &[(u32, String)]) {
+        if self.map.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<u32> = procs.iter().map(|(pid, _)| *pid).collect();
+        self.map.retain(|pid, _| live.contains(pid));
+    }
 }
 
 /// 快照失败按分钟级限流记录，避免异常时每秒刷日志
@@ -468,100 +529,154 @@ fn detect_draining(
 
 /// 黑名单判定：进程名或 exe 路径中任一目录名命中即排除。
 /// 忽略大小写与 .exe 后缀，按完整名精确比对（避免 "game" 之类泛词误伤整库）。
+#[cfg(test)]
 fn is_blacklisted(pname: &str, exe: &str, blacklist: &[String]) -> bool {
     if blacklist.is_empty() {
         return false;
     }
     let norm = |s: &str| s.trim().to_lowercase();
     let entries: Vec<String> = blacklist.iter().map(|b| norm(b)).collect();
+    is_blacklisted_norm(&norm(pname), &exe.to_lowercase(), &entries)
+}
+
+/// 已预处理（小写）的黑名单比对：pname/exe 必须已是小写
+fn is_blacklisted_norm(pname: &str, exe: &str, entries: &[String]) -> bool {
     let hit = |name: &str| -> bool {
-        let name = norm(name);
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let name = name.strip_suffix(".exe").unwrap_or(name);
         !name.is_empty() && entries.iter().any(|b| b == name)
     };
     hit(pname) || exe.split(['\\', '/']).any(hit)
 }
 
-/// 匹配到游戏的判定顺序：黑名单 → 显式进程名规则 → 显式目录规则 → Steam 库自动识别
-/// procs: (进程名含 .exe, exe 完整路径——拿不到路径时为空串，此时目录/Steam 规则跳过、进程名规则仍生效)
-fn find_game(
-    procs: &[(String, String)],
-    games: &[String],
-    blacklist: &[String],
-    steam_roots: &[String],
+/// 游戏规则的预处理结果：每轮扫描只构建一次，避免对每个进程重复小写化/分配
+struct GameRules {
+    blacklist: Vec<String>,
+    name_rules: Vec<(String, String)>,
+    dir_rules: Vec<(String, String)>,
+    steam_roots: Vec<String>,
     auto_steam: bool,
-) -> Option<String> {
-    // 目录规则：包含盘符或 UNC 前缀的条目
-    let dir_rules: Vec<(String, String)> = games
-        .iter()
-        .filter(|g| g.contains(':') || g.starts_with('\\'))
-        .map(|g| {
-            let mut d = g.trim().to_lowercase();
-            if !d.ends_with('\\') {
-                d.push('\\');
-            }
-            // 显示名取目录最后一段
-            let label = g
-                .trim_end_matches(['\\', '/'])
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(g)
-                .to_string();
-            (d, label)
-        })
-        .collect();
-    let name_rules: Vec<(String, String)> = games
-        .iter()
-        .filter(|g| !(g.contains(':') || g.starts_with('\\')))
-        .map(|g| {
-            let g = g.trim();
-            let needle = if g.to_lowercase().ends_with(".exe") {
-                g.to_lowercase()
-            } else {
-                format!("{}.exe", g.to_lowercase())
-            };
-            (needle, g.to_string())
-        })
-        .collect();
+}
 
-    for (pname_orig, exe_orig) in procs {
+impl GameRules {
+    fn new(games: &[String], blacklist: &[String], steam_roots: &[String], auto_steam: bool) -> Self {
+        // 目录规则：包含盘符或 UNC 前缀的条目
+        let dir_rules: Vec<(String, String)> = games
+            .iter()
+            .filter(|g| g.contains(':') || g.starts_with('\\'))
+            .map(|g| {
+                let mut d = g.trim().to_lowercase();
+                if !d.ends_with('\\') {
+                    d.push('\\');
+                }
+                // 显示名取目录最后一段
+                let label = g
+                    .trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(g)
+                    .to_string();
+                (d, label)
+            })
+            .collect();
+        let name_rules: Vec<(String, String)> = games
+            .iter()
+            .filter(|g| !(g.contains(':') || g.starts_with('\\')))
+            .map(|g| {
+                let g = g.trim();
+                let needle = if g.to_lowercase().ends_with(".exe") {
+                    g.to_lowercase()
+                } else {
+                    format!("{}.exe", g.to_lowercase())
+                };
+                (needle, g.to_string())
+            })
+            .collect();
+        Self {
+            blacklist: blacklist
+                .iter()
+                .map(|b| b.trim().to_lowercase())
+                .filter(|b| !b.is_empty())
+                .collect(),
+            name_rules,
+            dir_rules,
+            auto_steam,
+            steam_roots: steam_roots.to_vec(),
+        }
+    }
+
+    /// 是否需要进程完整路径（目录规则或 Steam 自动识别）
+    fn needs_path(&self) -> bool {
+        !self.dir_rules.is_empty() || self.auto_steam
+    }
+}
+
+/// 匹配到游戏的判定顺序：黑名单 → 显式进程名规则 → 显式目录规则 → Steam 库自动识别
+/// procs: (PID, 进程名含 .exe)。路径按需通过 PathCache 查询：
+/// 命中进程名规则或需要目录/Steam 规则时才查，其余进程完全不碰 OpenProcess。
+fn find_game(procs: &[(u32, String)], rules: &GameRules, cache: &mut PathCache) -> Option<String> {
+    let needs_exe = rules.needs_path();
+
+    for (pid, pname_orig) in procs {
         let pname = pname_orig.to_lowercase();
-        let exe = exe_orig.to_lowercase();
-
-        if pname.is_empty() && exe.is_empty() {
+        if pname.is_empty() {
             continue;
         }
 
-        // 0) 黑名单：命中即跳过（用户明确不当作游戏的进程/目录，优先于一切规则）
-        if is_blacklisted(&pname, &exe, blacklist) {
+        // 0) 黑名单（进程名部分）：不需要路径
+        if !rules.blacklist.is_empty() && is_blacklisted_norm(&pname, "", &rules.blacklist) {
             continue;
         }
 
         // 1) 显式进程名规则（与旧版一致：进程名包含 "{name}.exe"）
-        for (needle, label) in &name_rules {
+        let mut name_hit: Option<&String> = None;
+        for (needle, label) in &rules.name_rules {
             if !needle.is_empty() && pname.contains(needle) {
-                return Some(label.clone());
+                name_hit = Some(label);
+                break;
             }
         }
+
+        // 路径只在命中规则或需要目录/Steam 规则时才查（并按 PID 缓存）；
+        // 黑名单为空时，进程名命中无需再查路径
+        let need_exe_now = needs_exe || (name_hit.is_some() && !rules.blacklist.is_empty());
+        let exe_orig = if need_exe_now {
+            cache.path_of(*pid, pname_orig)
+        } else {
+            String::new()
+        };
+        let exe = if need_exe_now {
+            exe_orig.to_lowercase()
+        } else {
+            String::new()
+        };
+
+        if name_hit.is_some() {
+            // 命中进程名规则后再用完整路径排除黑名单目录
+            if !rules.blacklist.is_empty() && !exe.is_empty()
+                && is_blacklisted_norm("", &exe, &rules.blacklist)
+            {
+                continue;
+            }
+            return name_hit.cloned();
+        }
+
+        // 0') 黑名单（路径部分）：只对可能命中目录/Steam 规则的进程检查
+        if !rules.blacklist.is_empty() && is_blacklisted_norm("", &exe, &rules.blacklist) {
+            continue;
+        }
+
         // 2) 显式目录规则：进程 exe 位于该目录之下
-        for (dir, label) in &dir_rules {
+        for (dir, label) in &rules.dir_rules {
             if !exe.is_empty() && exe.starts_with(dir) {
                 return Some(label.clone());
             }
         }
         // 3) Steam 自动识别：exe 位于任意库的 steamapps/common 之下
         //    显示名取 common 下的游戏目录名（如 Wardogs），比进程名直观
-        if auto_steam && !exe.is_empty() {
-            for root in steam_roots {
+        if rules.auto_steam && !exe.is_empty() {
+            for root in &rules.steam_roots {
                 if exe.starts_with(root) {
-                    let label = match exe_orig.to_lowercase().find("\\common\\") {
-                        Some(pos) => exe_orig[pos + 8..]
-                            .split('\\')
-                            .next()
-                            .unwrap_or("")
-                            .to_string(),
-                        None => String::new(),
-                    };
+                    let label = steam_label(&exe_orig);
                     return Some(if label.is_empty() {
                         pname.trim_end_matches(".exe").to_string()
                     } else {
@@ -572,6 +687,17 @@ fn find_game(
         }
     }
     None
+}
+
+/// 取 `...\steamapps\common\<游戏目录>\...` 里的游戏目录名（大小写不敏感，避免按字节下标切片）
+fn steam_label(path: &str) -> String {
+    let mut segs = path.split(['\\', '/']);
+    while let Some(seg) = segs.next() {
+        if seg.eq_ignore_ascii_case("common") {
+            return segs.next().unwrap_or("").to_string();
+        }
+    }
+    String::new()
 }
 
 fn set_status(state: &AppState, s: MonitorStatus) {
@@ -652,19 +778,76 @@ mod tests {
     }
 
     #[test]
-    fn scan_processes_finds_processes_with_paths() {
+    fn scan_processes_finds_processes() {
         let procs = scan_processes_inner();
-        // 正常机器上至少几十个进程，且至少一部分能取到完整路径
+        // 正常机器上至少几十个进程
         assert!(procs.len() > 10, "进程数异常: {}", procs.len());
-        assert!(
-            procs.iter().any(|(_, exe)| exe.to_lowercase().ends_with(".exe")),
-            "没有任何进程取到 exe 路径"
-        );
+        assert!(procs.iter().any(|(_, name)| name.to_lowercase().ends_with(".exe")));
         // 自身必然在列
         assert!(
-            procs.iter().any(|(name, _)| name.eq_ignore_ascii_case("cargo.exe")
+            procs.iter().any(|(_, name)| name.eq_ignore_ascii_case("cargo.exe")
                 || name.to_lowercase().contains("cargo")),
             "进程列表里找不到 cargo"
         );
+    }
+
+    fn cache_with(pid: u32, name: &str, path: &str) -> PathCache {
+        let mut cache = PathCache::default();
+        cache.map.insert(pid, (name.to_string(), path.to_string()));
+        cache
+    }
+
+    #[test]
+    fn find_game_name_rule_works_without_path() {
+        let procs = vec![(1u32, "notepad.exe".to_string())];
+        let games = vec!["notepad".to_string()];
+        let rules = GameRules::new(&games, &[], &[], false);
+        let mut cache = PathCache::default();
+        assert_eq!(find_game(&procs, &rules, &mut cache), Some("notepad".into()));
+        // 纯进程名规则不触发任何路径查询
+        assert!(cache.map.is_empty());
+    }
+
+    #[test]
+    fn find_game_blacklist_blocks_name_rule_by_path() {
+        let procs = vec![(7u32, "launcher.exe".to_string())];
+        let games = vec!["launcher".to_string()];
+        let blacklist = vec!["wallpaper_engine".to_string()];
+        let rules = GameRules::new(&games, &blacklist, &[], false);
+        let mut cache = cache_with(
+            7,
+            "launcher.exe",
+            r"d:\steamlibrary\steamapps\common\wallpaper_engine\launcher.exe",
+        );
+        assert_eq!(find_game(&procs, &rules, &mut cache), None);
+    }
+
+    #[test]
+    fn find_game_dir_rule_and_steam_label() {
+        let procs = vec![(9u32, "game.exe".to_string())];
+        // 目录规则
+        let games = vec![r"d:\steam\steamapps\common\Wardogs".to_string()];
+        let rules = GameRules::new(&games, &[], &[], false);
+        let mut cache = cache_with(
+            9,
+            "game.exe",
+            r"d:\steam\steamapps\common\Wardogs\bin\game.exe",
+        );
+        assert_eq!(find_game(&procs, &rules, &mut cache), Some("Wardogs".into()));
+
+        // Steam 自动识别
+        let rules = GameRules::new(
+            &[],
+            &[],
+            &[r"d:\steamlibrary\steamapps\common\".to_string()],
+            true,
+        );
+        let mut cache = cache_with(
+            9,
+            "game.exe",
+            r"d:\steamlibrary\steamapps\common\wardogs\bin\game.exe",
+        );
+        assert_eq!(find_game(&procs, &rules, &mut cache), Some("wardogs".into()));
+        assert_eq!(steam_label(r"d:\x\steamapps\common\Wardogs\a.exe"), "Wardogs");
     }
 }

@@ -224,6 +224,7 @@ impl App {
             }
         })();
         app.state.set_gui_handles(cc.egui_ctx.clone(), app.native_hwnd);
+        app.state.gui_visible.store(start_visible, Ordering::SeqCst);
         // --show 显式启动：eframe 先把窗口建在屏幕中央，有记忆位置则立即移过去
         if start_visible {
             let saved = *app
@@ -259,7 +260,19 @@ impl App {
             ),
         );
         if !start_visible {
-            app.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // 不用 Visible(false)：winit 隐藏窗口后收不到重绘事件，eframe 会空转。
+            // 保持 winit 侧「可见」，用原生方式移到屏幕外 + 摘掉任务栏入口。
+            app.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            app.state.native_hide_window();
+            // eframe 首帧结束时会再调一次 winit set_visible(true)，可能把
+            // WS_EX_TOOLWINDOW 覆盖掉；首帧画完后再补一次（期间仍不可见）
+            let st = app.state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                if !st.gui_visible.load(Ordering::SeqCst) {
+                    st.native_hide_window();
+                }
+            });
         }
         app
     }
@@ -467,7 +480,16 @@ impl eframe::App for App {
         });
         if close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // 用原生方式移到屏幕外隐藏（见 state::native_hide_window），避免 winit 隐藏窗口后空转
+            self.state.native_hide_window();
+        }
+
+        // ---- 隐藏到托盘：不跑布局/绘制 ----
+        // winit 对隐藏窗口的重绘处理会把主线程顶到满核（实测点 X 后单核 ~95%），
+        // 这里直接跳过整帧 UI，只留 1 秒一次的轻量唤醒。
+        if !self.state.gui_visible.load(Ordering::SeqCst) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
         }
 
         // ---- UI ----
