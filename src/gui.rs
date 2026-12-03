@@ -603,16 +603,8 @@ impl App {
             ui.separator();
         }
 
-        // 假暂停告警 / 游戏运行但显示已暂停的说明
-        let fake = self.state.fake_pause.load(Ordering::SeqCst);
-        if fake {
-            ui.colored_label(
-                tone::warn(ui),
-                "⚠ 假暂停：云端标记「已暂停」但时长正在计费消耗。\
-                 空闲时工具会自动重新暂停修复；若反复出现，\
-                 请到雷神客户端手动暂停/恢复一次以刷新服务端状态。",
-            );
-        } else if matches!(monitor, MonitorStatus::InGame(_)) && pause_status == Some(1) {
+        // 游戏运行但显示已暂停的说明
+        if matches!(monitor, MonitorStatus::InGame(_)) && pause_status == Some(1) {
             // 游戏在跑但账号显示已暂停：多半是用户在客户端手动加速了，
             // 而客户端的加速会话不会取消「时长暂停」标记
             ui.colored_label(
